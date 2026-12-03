@@ -4,6 +4,7 @@
 For every configuration and workload (SimPoint-weighted), it reports:
 
   IPC          weighted IPC (identical in both tables)
+  Speedup      IPC / baseline IPC - 1
   Misses       on-path demand misses at that level
   Coverage     (baseline misses - misses) / baseline misses
                share of the baseline's misses the prefetcher removed;
@@ -20,7 +21,9 @@ For every configuration and workload (SimPoint-weighted), it reports:
            PREF_<LVL>_TOTAL_SENT is NOT used: it counts only DRAM-bound ones)
   late   = <LVL>_PREF_LATE (demand merged into a still in-flight prefetch)
 
-The "Overall" row uses summed counts and the geometric-mean IPC.
+The "Overall (k/n)" row covers only the k workloads where both the config and
+the baseline finished: summed counts and the geometric-mean speedup. Workloads
+with no data show n/a instead of being counted as zero misses.
 Writes dcache_table.{csv,md} and mlc_table.{csv,md}.
 """
 
@@ -49,7 +52,7 @@ LEVELS = {
     "mlc": {"miss": "MLC_MISS", "used": "PREF_MLC_TOTAL_USED",
             "sent": "PREF_UMLC_REQ_QUEUE_SENTREQ", "late": "MLC_PREF_LATE"},
 }
-COLUMNS = ["Config", "Workload", "IPC", "Misses", "Coverage", "Accuracy", "Timeliness"]
+COLUMNS = ["Config", "Workload", "IPC", "Speedup", "Misses", "Coverage", "Accuracy", "Timeliness"]
 
 
 def counter_name(available: Set[str], base: str) -> Optional[str]:
@@ -153,29 +156,53 @@ def main() -> int:
         print("ERROR: stat aggregation failed", file=sys.stderr)
         return 1
 
+    def ipc_of(config: str, wl: str) -> float:
+        return num(agg[f"{config} {wl} IPC"])
+
+    def has_data(config: str, wl: str) -> bool:
+        # A run with no IPC never finished (or never ran); its counters are
+        # missing too and must not be read as "0 misses".
+        return ipc_of(config, wl) > 0
+
     def counts_for(config: str, wl: str, spec: Dict[str, str]) -> Dict[str, float]:
         raw = {k: num(agg[f"{config} {wl} {names[b]}"]) for k, b in spec.items()}
+        # A counter absent from a finished run means the event never happened.
         return {k: (0.0 if math.isnan(v) else v) for k, v in raw.items()}
 
+    nan_counts = {"Misses": math.nan, "Coverage": math.nan,
+                  "Accuracy": math.nan, "Timeliness": math.nan}
     for level, spec in LEVELS.items():
         rows: List[Dict[str, object]] = []
-        base_total = sum(counts_for(args.baseline, wl, spec)["miss"] for wl in workloads)
         for config in configs:
             totals = {k: 0.0 for k in spec}
-            ipcs: List[float] = []
+            base_total = 0.0
+            ratios: List[float] = []
+            missing: List[str] = []
             for wl in workloads:
-                ipc = num(agg[f"{config} {wl} IPC"])
+                short = wl.rsplit("/", 1)[-1]
+                ipc = ipc_of(config, wl)
+                base_ipc = ipc_of(args.baseline, wl)
+                if not (has_data(config, wl) and has_data(args.baseline, wl)):
+                    missing.append(short)
+                    rows.append({"Config": config, "Workload": short,
+                                 "IPC": ipc if ipc > 0 else math.nan,
+                                 "Speedup": math.nan, **nan_counts})
+                    continue
                 counts = counts_for(config, wl, spec)
                 base_miss = counts_for(args.baseline, wl, spec)["miss"]
                 for k in totals:
                     totals[k] += counts[k]
-                if ipc > 0:
-                    ipcs.append(ipc)
-                rows.append({"Config": config, "Workload": wl.rsplit("/", 1)[-1],
-                             "IPC": ipc, **metrics(counts, base_miss)})
-            gmean = math.exp(sum(map(math.log, ipcs)) / len(ipcs)) if ipcs else math.nan
-            rows.append({"Config": config, "Workload": "Overall",
-                         "IPC": gmean, **metrics(totals, base_total)})
+                base_total += base_miss
+                ratios.append(ipc / base_ipc)
+                rows.append({"Config": config, "Workload": short, "IPC": ipc,
+                             "Speedup": ipc / base_ipc - 1, **metrics(counts, base_miss)})
+            # Overall covers only workloads where both this config and the
+            # baseline finished, so every config is compared like for like.
+            speedup = math.exp(sum(map(math.log, ratios)) / len(ratios)) - 1 if ratios else math.nan
+            rows.append({"Config": config, "Workload": f"Overall ({len(ratios)}/{len(workloads)})",
+                         "IPC": math.nan, "Speedup": speedup, **metrics(totals, base_total)})
+            if missing and level == "dcache":
+                print(f"WARNING: {config}: no data for {', '.join(missing)}", file=sys.stderr)
         write(rows, out / f"{level}_table", f"{level.upper()} prefetching")
     return 0
 
